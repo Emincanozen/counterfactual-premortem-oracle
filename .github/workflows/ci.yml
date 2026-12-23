@@ -26,10 +26,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Verify self-audit on counterfactual engine
+      - name: A destructive script must fail the strict check
         run: |
-          python scripts/counterfactual_engine.py scripts/counterfactual_engine.py --strict
-
-      - name: Verify self-audit on test suite
-        run: |
-          python scripts/counterfactual_engine.py tests/test_skill.py --strict
+          printf 'rm -rf "$DIR/"*\n' > danger.sh
+          if python scripts/counterfactual_engine.py danger.sh --strict; then exit 1; fi

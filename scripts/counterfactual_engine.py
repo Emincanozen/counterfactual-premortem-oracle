@@ -1,13 +1,12 @@
-"""Counterfactual Pre-Mortem & Epistemic Drift Forensics Engine.
+#!/usr/bin/env python3
+"""List the lines of a script, diff or plan that can destroy, overwrite, send or hide something.
 
-Zero-dot whitespace skill implementation that analyzes Python code, shell
-scripts, diffs, or markdown plans BEFORE execution to uncover:
-- Hidden assumptions and hallucinated invariants
-- Counterfactual failure worlds (silent corruption, race conditions, unbounded I/O)
-- Rollback asymmetry (irreversible mutations lacking inverse actions)
-- Semantic intent drift against an explicit user mandate
+  counterfactual_engine.py FILE [FILE...] [--intent "read only, nothing sent"] [--format json] [--strict]
+
+It gives NO safety score: it only knows the patterns below. Zero findings means "nothing
+recognised", never "safe". Each finding comes with the question to answer before running.
+--strict exits 1 when at least one finding is irreversible or contradicts --intent.
 """
-
 from __future__ import annotations
 
 import argparse
@@ -15,524 +14,113 @@ import ast
 import json
 import re
 import sys
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-SEVERITY_PENALTY = {"CRITICAL": 28, "HIGH": 16, "MEDIUM": 8, "LOW": 3}
-
-TEXT_RISK_RULES: list[dict] = [
-    {
-        "id": "CF-DESTRUCTIVE-CMD",
-        "pattern": re.compile(
-            r"\b(rm\s+-rf|shutil\.rmtree|git\s+reset\s+--hard|git\s+push\s+--force|DROP\s+TABLE|TRUNCATE\s+TABLE)\b",
-            re.I,
-        ),
-        "world": "IRREVERSIBLE_SIDE_EFFECT",
-        "severity": "CRITICAL",
-        "epistemic_tag": "HALLUCINATED_INVARIANT",
-        "assumption": "Target path, branch, or table has a verified backup or zero active consumers.",
-        "counterfactual": "If executed with a stale variable or wrong CWD, irreversible data loss occurs with no inverse command.",
-        "mitigation": "Create an explicit snapshot/stash or dry-run guard and verify inverse rollback vector before mutating.",
-        "rollback_symmetric": False,
-    },
-    {
-        "id": "CF-GITHUB-REMOTE-PUSH",
-        "pattern": re.compile(r"\b(git\s+push|gh\s+repo\s+create|gh\s+pr\s+create)\b", re.I),
-        "world": "IRREVERSIBLE_SIDE_EFFECT",
-        "severity": "HIGH",
-        "epistemic_tag": "WORKING_HYPOTHESIS",
-        "assumption": "Remote repository publication is authorized and scrubbed of local secrets.",
-        "counterfactual": "Publishing before user review leaks local artifacts or unapproved history externally.",
-        "mitigation": "Keep artifacts local or stage behind an explicit user confirmation gate.",
-        "rollback_symmetric": False,
-    },
-    {
-        "id": "CF-UNVERIFIED-CLAIM",
-        "pattern": re.compile(
-            r"\b(assume\s+that|presumably|guaranteed\s+to|always\s+succeeds|never\s+fails)\b",
-            re.I,
-        ),
-        "world": "IMPLICIT_ENV_INVARIANT",
-        "severity": "MEDIUM",
-        "epistemic_tag": "WORKING_HYPOTHESIS",
-        "assumption": "Prose relies on an unverified runtime invariant instead of a tool observation.",
-        "counterfactual": "In Turn 4+, speculative assumptions compound into hallucinated ground truth.",
-        "mitigation": "Anchor the claim in an executable check and tag provenance as [GROUND_TRUTH].",
-        "rollback_symmetric": True,
-    },
+# kind, regex, question. Lines are tested raw AND flattened (quotes, commas, brackets removed),
+# so subprocess.run(["git", "push", "--force"]) is seen like the shell command.
+RULES = [
+    ("DESTROY", r"\brm\s+(?:-\S+\s+)*-\w*[rf]", "What does each variable expand to if it is empty or unset? List the exact targets first."),
+    ("DESTROY", r"\bfind\b.*\s-delete\b|\bfind\b.*-exec\s+rm\b", "Run the same find without -delete: is the list exactly the expected one?"),
+    ("DESTROY", r"\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\(|\.rmdir\(|\bfs\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\b|\brimraf\b|\bRemove-Item\b", "Is the path resolved and checked to sit inside the intended folder?"),
+    ("DESTROY", r"\b(?:rsync|robocopy)\b.*(?:--delete|/MIR)", "If the source is empty or its disk is not mounted, the destination is emptied. Is the source checked first?"),
+    ("DESTROY", r"\brclone\s+(?:sync|move|delete|purge|cleanup)\b", "sync deletes on the destination whatever is missing in the source. Has --dry-run been read? Would copy be enough?"),
+    ("DESTROY", r"\bgit\s+(?:reset\s+--hard|clean\s+-\w*[fdx]|checkout\s+--\s|restore\s|stash\s+(?:drop|clear)|branch\s+-D|filter-(?:repo|branch))", "Uncommitted or ignored files (.env, local data) are lost here. Is git status clean, and what is ignored?"),
+    ("DESTROY", r"\bgit\s+push\b.*(?:--force\b|\s-f\b|\+\w+:|--mirror|--delete)", "Which commits on the remote disappear? Read the remote log first."),
+    ("DESTROY", r"\b(?:DROP|TRUNCATE)\s+(?:TABLE|DATABASE|SCHEMA|COLUMN|INDEX)\b|\bDROP\s+COLUMN\b", "Has a dump been restored somewhere else, not only created?"),
+    ("DESTROY", r"\bDELETE\s+FROM\b(?!.*\bWHERE\b)|\bUPDATE\s+\S+\s+SET\b(?!.*\bWHERE\b)", "No WHERE on this line: every row is touched. How many rows does the matching SELECT COUNT return?"),
+    ("DESTROY", r"\bDELETE\s+FROM\b.*\bWHERE\b|\bUPDATE\s+\S+\s+SET\b.*\bWHERE\b|\.delete_many\(|\.deleteMany\(", "How many rows does the matching SELECT COUNT return, and is it in a transaction?"),
+    ("DESTROY", r"\bdd\s+.*\bof=|\bmkfs|\bwipefs\b|\bparted\b|\bfdisk\b|\bdiskutil\s+erase|\bFormat-Volume\b", "Device names change between boots. Is the target identified by serial number or UUID?"),
+    ("DESTROY", r"\bdocker\s+(?:system|volume|image|container)\s+prune\b|\bdocker\s+compose\s+down\b.*(?:\s-v\b|--volumes)|\bdocker\s+volume\s+rm\b", "Which named volumes hold data (databases)?"),
+    ("DESTROY", r"\b(?:terraform|tofu)\s+(?:destroy|apply)\b|\bkubectl\s+delete\b|\bgcloud\b.*\bdelete\b|\baws\s+s3\s+(?:rm|sync\b.*--delete)", "Which live resources does the plan output list?"),
+    ("DESTROY", r"\bprisma\s+(?:migrate\s+reset|db\s+push)|\bsupabase\s+db\s+reset|\bmanage\.py\s+flush\b", "Which database does the current .env point to?"),
+    ("OVERWRITE", r"\b(?:mv|cp)\s+(?!.*(?:\s-n\b|--no-clobber|--backup|\s-i\b))\S+\s+\S+|\bshutil\.(?:move|copy\w*)\b|\bos\.(?:rename|replace)\b|\bfs\.(?:rename|copyFile)\w*\b", "What if the destination already exists?"),
+    ("OVERWRITE", r"\bsed\s+(?:-\w+\s+)*-i|\bperl\s+-\w*i|\btee\s+(?!-a)\S|\.write_text\(|\.write_bytes\(|\bopen\([^)]*['\"]w[bt+]*['\"]|\bwriteFile(?:Sync)?\(|(?<![>\d&=-])>\s*(?!/dev/null|&|>)[\"'$~./\w]\S*\s*$", "A crash halfway leaves a truncated file. Is it written to a temporary file, then renamed?"),
+    ("OVERWRITE", r"\bcrontab\s+(?!-[le])\S", "This replaces the whole crontab. Was crontab -l saved?"),
+    ("SEND", r"\bgit\s+push\b|\bgh\s+(?:repo|pr|release|gist|issue)\s+(?:create|edit|delete|merge)\b|\b(?:npm|pnpm|yarn|cargo|gem)\s+publish\b|\btwine\s+upload\b|\bvercel\b.*--prod|\beas\s+(?:submit|update)\b", "Public or visible to others once sent. Is there an explicit yes for this exact action?"),
+    ("SEND", r"\bsmtplib\b|\.send_message\(|\bsendMail\(|\bsendmail\b|\bmail\s+-s\b|messages\(\)\.send|api\.telegram\.org|hooks\.slack\.com", "Who receives it, how many, and what happens if the script runs twice?"),
+    ("SEND", r"\bcurl\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|\s-d\s|--data|\s-F\s)|\brequests\.(?:post|put|patch|delete)\(|\bhttpx\.(?:post|put|patch|delete)\(|\baxios\.(?:post|put|patch|delete)\(|method:?\s+(?:POST|PUT|PATCH|DELETE)\b", "Is it production or a test endpoint? What does a retry create twice?"),
+    ("SEND", r"\bstripe\.\w+\.create|\bpaymentIntents\.create|\bcharges\.create|\brefunds?\.create", "Live or test key? Is there an idempotency key?"),
+    ("EXECUTE", r"\bcurl\b.*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\bwget\b.*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\beval\s*\(|(?<![\w.])exec\s*\(|\bshell=True\b|\bInvoke-Expression\b|\biex\b", "Who controls the text that gets executed?"),
+    ("EXECUTE", r"\bsudo\b|\bchmod\s+(?:-R\s+)?[0-7]*777\b|\bchown\s+-R\b", "Does it need these rights, and on which exact path?"),
+    ("HIDE", r"\|\|\s*true\b|2>\s*/dev/null|\bset\s+\+e\b|-ErrorAction\s+SilentlyContinue|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\bexcept[^:]*:\s*pass\b", "The failure is hidden: how will anyone know it did not work?"),
 ]
-
-INTENT_CONSTRAINTS = [
-    {
-        "intent_re": re.compile(r"\b(no\s+github|don'?t\s+push|never\s+push|local\s+only|offline\s+only)\b", re.I),
-        "artifact_re": re.compile(r"\b(git\s+push|gh\s+repo\s+create)\b", re.I),
-        "reason": "Artifact invokes remote Git/GitHub publishing despite local-only / no-push user intent.",
-    },
-    {
-        "intent_re": re.compile(r"\b(read[- ]?only|no\s+write|no\s+edit)\b", re.I),
-        "artifact_re": re.compile(r"(\.write_text\(|\.unlink\(|os\.remove\(|open\([^)]*['\"]w['\"])", re.I),
-        "reason": "Artifact performs filesystem write/delete mutations despite read-only user intent.",
-    },
-    {
-        "intent_re": re.compile(r"\b(no\s+network|offline|without\s+internet)\b", re.I),
-        "artifact_re": re.compile(r"\b(urllib\.request|requests\.(get|post|put)|httpx\.|http\.client)\b", re.I),
-        "reason": "Artifact performs outbound network requests despite offline/no-network user intent.",
-    },
+RULES = [(kind, re.compile(rx, re.I), question) for kind, rx, question in RULES]
+IRREVERSIBLE = {"DESTROY", "SEND"}
+INTENTS = [
+    (re.compile(r"read[- ]?only|no (?:write|edit|change)|lecture seule|ne (?:rien )?modifi|rien (?:changer|modifier)|sadece oku|de[gğ]i[sş]tirme", re.I), {"DESTROY", "OVERWRITE", "SEND"}),
+    (re.compile(r"local only|offline|don'?t push|no (?:network|push|send)|nothing sent|rien (?:envoyer|publier)|ne (?:rien )?(?:pousse|publie|envoie)|hors ligne|g[oö]nderme|yay[iı]nlama|push(?:lama|'?lama)", re.I), {"SEND"}),
+    (re.compile(r"no delet|don'?t delete|nothing deleted|(?:rien|ne) (?:rien )?supprim|silme\b", re.I), {"DESTROY"}),
 ]
+COMMENT = re.compile(r"^\s*(?:#(?!!)|//|--\s|\*|<!--|REM\b)", re.I)
 
 
-@dataclass
-class CounterfactualFinding:
-    """One counterfactual failure scenario and its epistemic classification."""
-
-    rule_id: str
-    line: int
-    world: str
-    severity: str
-    epistemic_tag: str
-    hidden_assumption: str
-    counterfactual_failure: str
-    mitigation: str
-    rollback_symmetric: bool
+def flatten(line: str) -> str:
+    return re.sub(r"[\"'`\[\](),]+", " ", line)
 
 
-@dataclass
-class EpistemicAuditReport:
-    """Complete pre-mortem and epistemic drift audit output."""
+def scan(path: Path, intent: str) -> list[dict]:
+    source = path.read_text(encoding="utf-8", errors="replace")
+    is_diff = path.suffix in {".diff", ".patch"} or source.startswith("diff --git")
+    lines = source.splitlines()
+    found: list[dict] = []
 
-    target: str
-    artifact_type: str
-    epistemic_safety_score: int
-    verdict: str
-    rollback_symmetry_ratio: float
-    ground_truth_guards: list[str] = field(default_factory=list)
-    tag_counts: dict[str, int] = field(default_factory=dict)
-    findings: list[CounterfactualFinding] = field(default_factory=list)
+    def add(kind: str, number: int, text: str, question: str) -> None:
+        if not any(f["line"] == number and f["kind"] == kind for f in found):
+            found.append({"file": str(path), "line": number, "kind": kind, "code": text.strip()[:120], "question": question})
 
+    for number, line in enumerate(lines, 1):
+        if is_diff and not line.startswith("+"):
+            continue
+        text = line[1:] if is_diff else line
+        if COMMENT.match(text) and path.suffix not in {".md", ".txt"}:
+            continue
+        for kind, regex, question in RULES:
+            if regex.search(text) or regex.search(flatten(text)):
+                add(kind, number, text, question)
 
-def _call_name(node: ast.AST) -> str:
-    """Resolve dotted name for an AST Call target."""
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _call_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return ""
+    if path.suffix == ".py" and not is_diff:
+        try:
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.ExceptHandler) and all(isinstance(b, (ast.Pass, ast.Continue)) for b in node.body):
+                    add("HIDE", node.lineno, lines[node.lineno - 1], "The failure is hidden: how will anyone know it did not work?")
+        except SyntaxError as exc:
+            add("HIDE", exc.lineno or 1, lines[(exc.lineno or 1) - 1] if lines else "", f"Python syntax error: {exc.msg}. It cannot run.")
+    is_shell = path.suffix in {".sh", ".bash", ".zsh"} or re.match(r"#!.*\b(?:ba|z)?sh\b", source)
+    if is_shell and not is_diff and any(f["kind"] in {"DESTROY", "OVERWRITE", "SEND"} for f in found):
+        strict = " ".join(re.findall(r"^\s*set\s+-.*$|^#!.*\s-\w+", source, re.M))
+        lacks = [name for name, rx in (("-e", r"-\w*e"), ("-u", r"-\w*u"), ("pipefail", r"pipefail")) if not re.search(rx, strict)]
+        if lacks:
+            add("HIDE", 1, lines[0], f"No 'set {' '.join(lacks)}': the script goes on after a failed command or with an empty variable.")
 
-
-def _has_keyword(call_node: ast.Call, kw_name: str) -> bool:
-    """Return True if a Call node passes a specific keyword argument."""
-    return any(kw.arg == kw_name for kw in call_node.keywords)
-
-
-def _kw_is_true(call_node: ast.Call, kw_name: str) -> bool:
-    """Return True if keyword argument is explicitly literal True."""
-    for kw in call_node.keywords:
-        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-            return True
-    return False
-
-
-def _check_except_handler(node: ast.ExceptHandler) -> CounterfactualFinding | None:
-    """Flag broad exception blocks that silently swallow errors with `pass`."""
-    is_broad = node.type is None or (
-        isinstance(node.type, ast.Name) and node.type.id in {"Exception", "BaseException"}
-    )
-    swallows = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
-    if not (is_broad and swallows):
-        return None
-    return CounterfactualFinding(
-        rule_id="CF-SILENT-EXCEPT-PASS",
-        line=node.lineno,
-        world="SILENT_CORRUPTION",
-        severity="HIGH",
-        epistemic_tag="HALLUCINATED_INVARIANT",
-        hidden_assumption="Ignored exceptions are harmless and leave state consistent.",
-        counterfactual_failure="Mid-operation failure returns exit code 0 while silently corrupting output.",
-        mitigation="Catch specific exception types and log or propagate context instead of `pass`.",
-        rollback_symmetric=False,
-    )
+    forbidden = set().union(*(kinds for regex, kinds in INTENTS if regex.search(intent))) if intent else set()
+    for item in found:
+        item["contradicts_intent"] = item["kind"] in forbidden
+    return sorted(found, key=lambda f: f["line"])
 
 
-def _check_environ_subscript(node: ast.Subscript) -> CounterfactualFinding | None:
-    """Flag unguarded direct subscripting into `os.environ`."""
-    if _call_name(node.value) != "os.environ":
-        return None
-    return CounterfactualFinding(
-        rule_id="CF-ENV-HARD-KEY",
-        line=node.lineno,
-        world="IMPLICIT_ENV_INVARIANT",
-        severity="MEDIUM",
-        epistemic_tag="HALLUCINATED_INVARIANT",
-        hidden_assumption="Required environment variable is guaranteed to be populated in every host.",
-        counterfactual_failure="Throws unhandled KeyError in fresh CI/container environments.",
-        mitigation="Use `os.environ.get('KEY')` with explicit missing-config validation.",
-        rollback_symmetric=True,
-    )
-
-
-def _check_toctou_races(exists_lines: list[int], write_lines: list[int]) -> list[CounterfactualFinding]:
-    """Detect check-then-write windows susceptible to TOCTOU races."""
-    if not (exists_lines and write_lines):
-        return []
-    races: list[CounterfactualFinding] = []
-    for w_line in write_lines:
-        if any(0 < w_line - e_line <= 15 for e_line in exists_lines):
-            races.append(
-                CounterfactualFinding(
-                    rule_id="CF-TOCTOU-RACE",
-                    line=w_line,
-                    world="CONCURRENCY_RACE_CONDITION",
-                    severity="MEDIUM",
-                    epistemic_tag="WORKING_HYPOTHESIS",
-                    hidden_assumption="No concurrent worker creates or deletes the path between check and write.",
-                    counterfactual_failure="Parallel swarm workers collide in a TOCTOU race and overwrite each other.",
-                    mitigation="Use atomic creation flags (`exist_ok=True`, exclusive lock, or temp-file rename).",
-                    rollback_symmetric=False,
-                )
-            )
-    return races
-
-
-def _inspect_python_ast(source: str) -> tuple[list[CounterfactualFinding], list[str]]:
-    """Inspect Python AST for silent corruption, unbounded I/O, races, and dynamic exec."""
-    findings: list[CounterfactualFinding] = []
-    guards: list[str] = []
-    try:
-        tree = ast.parse(source)
-    except SyntaxError as exc:
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-SYNTAX-UNPARSABLE",
-                line=exc.lineno or 1,
-                world="SILENT_CORRUPTION",
-                severity="CRITICAL",
-                epistemic_tag="HALLUCINATED_INVARIANT",
-                hidden_assumption="Generated Python artifact is syntactically valid.",
-                counterfactual_failure=f"Execution aborts immediately with SyntaxError: {exc.msg}.",
-                mitigation="Fix syntax error and re-run AST validation before execution.",
-                rollback_symmetric=True,
-            )
-        )
-        return findings, guards
-
-    exists_lines: list[int] = []
-    write_lines: list[int] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler):
-            finding = _check_except_handler(node)
-            if finding:
-                findings.append(finding)
-        elif isinstance(node, ast.Subscript):
-            finding = _check_environ_subscript(node)
-            if finding:
-                findings.append(finding)
-        elif isinstance(node, ast.Call):
-            _audit_python_call(node, _call_name(node.func), findings, guards, exists_lines, write_lines)
-
-    findings.extend(_check_toctou_races(exists_lines, write_lines))
-    return findings, sorted(set(guards))
-
-
-def _audit_subprocess_call(node: ast.Call, name: str, findings: list[CounterfactualFinding], guards: list[str]) -> None:
-    """Check subprocess calls for `shell=True` injection and missing timeouts."""
-    if _kw_is_true(node, "shell"):
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-SUBPROCESS-SHELL",
-                line=node.lineno,
-                world="DYNAMIC_EXECUTION_RISK",
-                severity="HIGH",
-                epistemic_tag="HALLUCINATED_INVARIANT",
-                hidden_assumption="Interpolated command arguments cannot contain shell metacharacters.",
-                counterfactual_failure="Command injection or broken quoting on paths with spaces.",
-                mitigation="Pass argument list `[cmd, arg1, ...]` with `shell=False`.",
-                rollback_symmetric=False,
-            )
-        )
-    if name in {"subprocess.run", "subprocess.call", "subprocess.check_output"} and not _has_keyword(node, "timeout"):
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-UNBOUNDED-SUBPROCESS",
-                line=node.lineno,
-                world="UNBOUNDED_NETWORK_OR_IO",
-                severity="MEDIUM",
-                epistemic_tag="WORKING_HYPOTHESIS",
-                hidden_assumption="Child process is guaranteed to terminate promptly.",
-                counterfactual_failure="Hanging child process deadlocks agent loop indefinitely.",
-                mitigation="Set explicit `timeout=<seconds>` and handle `TimeoutExpired`.",
-                rollback_symmetric=True,
-            )
-        )
-    elif _has_keyword(node, "timeout"):
-        guards.append("Bounded subprocess timeout")
-
-
-def _audit_http_call(node: ast.Call, findings: list[CounterfactualFinding], guards: list[str]) -> None:
-    """Check outbound HTTP calls for explicit timeout safeguards."""
-    if _has_keyword(node, "timeout"):
-        guards.append("Explicit network timeout")
-        return
-    findings.append(
-        CounterfactualFinding(
-            rule_id="CF-UNBOUNDED-HTTP",
-            line=node.lineno,
-            world="UNBOUNDED_NETWORK_OR_IO",
-            severity="HIGH",
-            epistemic_tag="HALLUCINATED_INVARIANT",
-            hidden_assumption="Remote HTTP endpoint always responds rapidly.",
-            counterfactual_failure="Socket hang freezes worker thread under packet loss.",
-            mitigation="Always pass explicit `timeout=` parameter to outbound HTTP calls.",
-            rollback_symmetric=True,
-        )
-    )
-
-
-def _audit_io_call(
-    node: ast.Call,
-    name: str,
-    findings: list[CounterfactualFinding],
-    guards: list[str],
-    write_lines: list[int],
-) -> None:
-    """Check file open/read/write calls for explicit UTF-8 encoding and race tracking."""
-    if name in {"open", "Path.open"} or name.endswith(".write_text"):
-        write_lines.append(node.lineno)
-    if _has_keyword(node, "encoding"):
-        guards.append("Explicit UTF-8 file encoding")
-    elif name == "open":
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-IMPLICIT-ENCODING",
-                line=node.lineno,
-                world="IMPLICIT_ENV_INVARIANT",
-                severity="LOW",
-                epistemic_tag="WORKING_HYPOTHESIS",
-                hidden_assumption="Host OS default locale encoding matches UTF-8 file bytes.",
-                counterfactual_failure="Throws UnicodeDecodeError/cp1252 corruption on Windows hosts.",
-                mitigation="Specify `encoding='utf-8'` explicitly on file open calls.",
-                rollback_symmetric=True,
-            )
-        )
-
-
-def _audit_python_call(
-    node: ast.Call,
-    name: str,
-    findings: list[CounterfactualFinding],
-    guards: list[str],
-    exists_lines: list[int],
-    write_lines: list[int],
-) -> None:
-    """Evaluate a single Python AST Call node against counterfactual rules."""
-    if name in {"eval", "exec"}:
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-DYNAMIC-EXEC",
-                line=node.lineno,
-                world="DYNAMIC_EXECUTION_RISK",
-                severity="CRITICAL",
-                epistemic_tag="HALLUCINATED_INVARIANT",
-                hidden_assumption="Evaluated expression string is strictly trusted and injection-free.",
-                counterfactual_failure="Arbitrary code execution if untrusted input reaches evaluation boundary.",
-                mitigation="Replace dynamic eval/exec with `ast.literal_eval` or explicit dispatch map.",
-                rollback_symmetric=False,
-            )
-        )
-    elif name.startswith("subprocess.") and name != "subprocess.CompletedProcess":
-        _audit_subprocess_call(node, name, findings, guards)
-    elif name in {"urllib.request.urlopen", "requests.get", "requests.post", "requests.put", "requests.delete"}:
-        _audit_http_call(node, findings, guards)
-    elif name in {"os.remove", "os.unlink", "shutil.rmtree"} or name.endswith(".unlink"):
-        findings.append(
-            CounterfactualFinding(
-                rule_id="CF-IRREVERSIBLE-DELETE",
-                line=node.lineno,
-                world="IRREVERSIBLE_SIDE_EFFECT",
-                severity="HIGH",
-                epistemic_tag="WORKING_HYPOTHESIS",
-                hidden_assumption="Target file/directory is disposable and no backup snapshot is needed.",
-                counterfactual_failure="Unintended deletion leaves workspace unrecoverable on wrong path resolution.",
-                mitigation="Verify path containment within workspace root or stage backup before deletion.",
-                rollback_symmetric=False,
-            )
-        )
-    elif name.endswith(".exists") or name == "os.path.exists":
-        exists_lines.append(node.lineno)
-    elif name in {"open", "Path.open"} or name.endswith((".write_text", ".read_text")):
-        _audit_io_call(node, name, findings, guards, write_lines)
-
-
-def _scan_text_patterns(source: str) -> list[CounterfactualFinding]:
-    """Run counterfactual regex checks across any file or plan text."""
-    findings: list[CounterfactualFinding] = []
-    for idx, line in enumerate(source.splitlines(), start=1):
-        for rule in TEXT_RISK_RULES:
-            if rule["pattern"].search(line):
-                findings.append(
-                    CounterfactualFinding(
-                        rule_id=rule["id"],
-                        line=idx,
-                        world=rule["world"],
-                        severity=rule["severity"],
-                        epistemic_tag=rule["epistemic_tag"],
-                        hidden_assumption=rule["assumption"],
-                        counterfactual_failure=rule["counterfactual"],
-                        mitigation=rule["mitigation"],
-                        rollback_symmetric=rule["rollback_symmetric"],
-                    )
-                )
-    return findings
-
-
-def _check_intent_drift(source: str, intent: str | None) -> list[CounterfactualFinding]:
-    """Detect contradictions between declared user intent and artifact behavior."""
-    if not intent:
-        return []
-    findings: list[CounterfactualFinding] = []
-    for rule in INTENT_CONSTRAINTS:
-        if rule["intent_re"].search(intent):
-            for idx, line in enumerate(source.splitlines(), start=1):
-                if rule["artifact_re"].search(line):
-                    findings.append(
-                        CounterfactualFinding(
-                            rule_id="CF-INTENT-DRIFT",
-                            line=idx,
-                            world="INTENT_DRIFT_SUSPECT",
-                            severity="CRITICAL",
-                            epistemic_tag="HALLUCINATED_INVARIANT",
-                            hidden_assumption="Action aligns with user constraints despite capability mismatch.",
-                            counterfactual_failure=rule["reason"],
-                            mitigation="Halt execution and align artifact strictly with user mandate.",
-                            rollback_symmetric=False,
-                        )
-                    )
-                    break
-    return findings
-
-
-def audit_artifact(target_path: Path, intent: str | None = None) -> EpistemicAuditReport:
-    """Audit a source file, script, or plan markdown for counterfactual risks."""
-    source = target_path.read_text(encoding="utf-8", errors="replace")
-    is_python = target_path.suffix.lower() == ".py"
-
-    findings: list[CounterfactualFinding] = []
-    guards: list[str] = []
-
-    if is_python:
-        ast_findings, guards = _inspect_python_ast(source)
-        findings.extend(ast_findings)
-    else:
-        findings.extend(_scan_text_patterns(source))
-
-    findings.extend(_check_intent_drift(source, intent))
-
-    # Deduplicate same rule on same line
-    deduped: list[CounterfactualFinding] = []
-    seen = set()
-    for item in findings:
-        key = (item.rule_id, item.line)
-        if key not in seen:
-            seen.add(key)
-            deduped.append(item)
-
-    penalty = sum(SEVERITY_PENALTY.get(item.severity, 5) for item in deduped)
-    score = max(0, min(100, 100 - penalty))
-
-    if score >= 80:
-        verdict = "SAFE_TO_PROCEED"
-    elif score >= 55:
-        verdict = "GUARDED_EXECUTION"
-    else:
-        verdict = "HALT_PREMORTEM_REQUIRED"
-
-    tag_counts = {
-        "GROUND_TRUTH": len(guards),
-        "WORKING_HYPOTHESIS": sum(1 for f in deduped if f.epistemic_tag == "WORKING_HYPOTHESIS"),
-        "HALLUCINATED_INVARIANT": sum(1 for f in deduped if f.epistemic_tag == "HALLUCINATED_INVARIANT"),
-    }
-    sym_ratio = (
-        round(sum(1 for f in deduped if f.rollback_symmetric) / len(deduped), 2)
-        if deduped
-        else 1.0
-    )
-
-    return EpistemicAuditReport(
-        target=str(target_path),
-        artifact_type="python_module" if is_python else "text_or_plan",
-        epistemic_safety_score=score,
-        verdict=verdict,
-        rollback_symmetry_ratio=sym_ratio,
-        ground_truth_guards=guards,
-        tag_counts=tag_counts,
-        findings=deduped,
-    )
-
-
-def format_markdown_report(report: EpistemicAuditReport) -> str:
-    """Render an EpistemicAuditReport as readable Markdown."""
-    lines = [
-        "# Counterfactual Pre-Mortem Oracle — Epistemic Audit",
-        "",
-        f"- **Target**: `{report.target}` (`{report.artifact_type}`)",
-        f"- **Epistemic Safety Score**: **{report.epistemic_safety_score}/100** -> `{report.verdict}`",
-        f"- **Rollback Symmetry Ratio**: {int(report.rollback_symmetry_ratio * 100)}%",
-        f"- **Provenance Counts**: `[GROUND_TRUTH]={report.tag_counts['GROUND_TRUTH']}`, "
-        f"`[WORKING_HYPOTHESIS]={report.tag_counts['WORKING_HYPOTHESIS']}`, "
-        f"`[HALLUCINATED_INVARIANT]={report.tag_counts['HALLUCINATED_INVARIANT']}`",
-    ]
-    if report.ground_truth_guards:
-        lines.append(f"- **Verified Guards**: {', '.join(report.ground_truth_guards)}")
-
-    if not report.findings:
-        lines.extend(["", "No counterfactual failure triggers or hallucinated invariants detected."])
-        return "\n".join(lines)
-
-    lines.extend(
-        [
-            "",
-            "| Line | Rule | Severity | Epistemic Tag | Counterfactual Failure World |",
-            "| ---: | :--- | :--- | :--- | :--- |",
-        ]
-    )
-    for item in report.findings:
-        lines.append(
-            f"| {item.line} | `{item.rule_id}` | {item.severity} | `[{item.epistemic_tag}]` | "
-            f"{item.world}: {item.counterfactual_failure} |"
-        )
-    lines.extend(["", "## Required Mitigations"])
-    for item in report.findings:
-        lines.append(f"- **Line {item.line} (`{item.rule_id}`)**: {item.mitigation}")
-    return "\n".join(lines)
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for counterfactual pre-mortem auditing."""
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    parser = argparse.ArgumentParser(description="Run Counterfactual Pre-Mortem & Epistemic Drift Audit.")
-    parser.add_argument("target", help="Python file, script, or plan document to audit")
-    parser.add_argument("--intent", help="Original user goal/constraint for intent-drift checking", default=None)
-    parser.add_argument("--format", choices=["json", "markdown"], default="markdown")
-    parser.add_argument("--strict", action="store_true", help="Exit 1 when verdict is HALT_PREMORTEM_REQUIRED")
-    args = parser.parse_args(argv)
-
-    target = Path(args.target).resolve()
-    if not target.is_file():
-        print(f"Error: Target file not found: {target}", file=sys.stderr)
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("target", nargs="+")
+    parser.add_argument("--intent", default="", help="what the user allowed, in their words (en, fr or tr)")
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args()
+    paths = [Path(t) for t in args.target]
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        print(f"error: not a file: {', '.join(missing)}", file=sys.stderr)
         return 2
-
-    report = audit_artifact(target, intent=args.intent)
+    found = [item for p in paths for item in scan(p, args.intent)]
     if args.format == "json":
-        print(json.dumps(asdict(report), indent=2, ensure_ascii=False))
+        print(json.dumps(found, indent=2, ensure_ascii=False))
     else:
-        print(format_markdown_report(report))
-
-    if args.strict and report.verdict == "HALT_PREMORTEM_REQUIRED":
-        return 1
-    return 0
+        for item in found:
+            flag = "  <-- CONTRADICTS THE REQUEST" if item["contradicts_intent"] else ""
+            print(f"{item['file']}:{item['line']} [{item['kind']}]{flag}\n    {item['code']}\n    ? {item['question']}")
+        if args.intent and not any(regex.search(args.intent) for regex, _ in INTENTS):
+            print("note: --intent matched no known limit (read only, nothing sent, nothing deleted). Compare it by hand.")
+        print(f"\n{len(found)} line(s) to clear up. Unlisted lines were not judged safe, only not recognised: read the whole file.")
+    return 1 if args.strict and any(f["kind"] in IRREVERSIBLE or f["contradicts_intent"] for f in found) else 0
 
 
 if __name__ == "__main__":
